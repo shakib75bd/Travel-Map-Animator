@@ -859,10 +859,36 @@
           if (!raw) return false;
           const parsed = JSON.parse(raw);
           if (!parsed || typeof parsed !== "object") return false;
+
+          // Sanitize saved places so corrupt coordinates never crash the renderer
+          const cleanPlaces = {};
+          if (parsed.places && typeof parsed.places === "object") {
+            for (const [k, p] of Object.entries(parsed.places)) {
+              if (!p || typeof p !== "object") continue;
+              const lat = Number(p.lat);
+              const lng = Number(p.lng);
+              if (Number.isFinite(lat) && Number.isFinite(lng)) {
+                const name = String(p.name || k).trim();
+                if (name) {
+                  cleanPlaces[name] = {
+                    name,
+                    lat: clamp(lat, -85, 85),
+                    lng: clamp(lng, -180, 180),
+                    country: p.country || "WW"
+                  };
+                }
+              }
+            }
+          }
+
+          const cleanLegs = Array.isArray(parsed.legs)
+            ? parsed.legs.filter(l => l && typeof l.from === "string" && typeof l.to === "string" && cleanPlaces[l.from] && cleanPlaces[l.to])
+            : [];
+
           project = {
             bulkText: typeof parsed.bulkText === "string" ? parsed.bulkText : PRESET_TEXTS.demo,
-            places: parsed.places || {},
-            legs: Array.isArray(parsed.legs) ? parsed.legs : [],
+            places: cleanPlaces,
+            legs: cleanLegs,
             settings: { ...project.settings, ...(parsed.settings || {}), mapStyle: "satellite" }
           };
           return true;
@@ -963,29 +989,37 @@
         }
         // 2. Check built-in instant dictionary
         if (BUILTIN_PLACES[key]) {
-          const hit = { ...BUILTIN_PLACES[key] };
-          project.places[hit.name] = hit;
-          return hit;
+          const placeObj = { ...BUILTIN_PLACES[key] };
+          project.places[placeObj.name] = placeObj;
+          return placeObj;
         }
-        // 3. Check localStorage geocache
+        // 3. Check local geocoding cache
         if (geoCache[key]) {
-          const hit = { ...geoCache[key] };
-          project.places[hit.name] = hit;
-          return hit;
+          const placeObj = { ...geoCache[key] };
+          project.places[placeObj.name] = placeObj;
+          return placeObj;
         }
-        // 4. Query OpenStreetMap Nominatim worldwide
+        // 4. Query OpenStreetMap Nominatim worldwide (with 8s timeout so UI never hangs)
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
         try {
           const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&addressdetails=1&q=${encodeURIComponent(clean)}`;
-          const res = await fetch(url, { headers: { "Accept": "application/json" } });
+          const res = await fetch(url, {
+            headers: { "Accept": "application/json" },
+            signal: controller ? controller.signal : undefined
+          });
           if (!res.ok) return null;
           const data = await res.json();
           if (!Array.isArray(data) || data.length === 0) return null;
           const top = data[0];
+          const lat = parseFloat(top.lat);
+          const lng = parseFloat(top.lon);
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
           const country = (top.address && top.address.country_code) ? top.address.country_code.toUpperCase() : "WW";
           const placeObj = {
             name: clean,
-            lat: parseFloat(top.lat),
-            lng: parseFloat(top.lon),
+            lat,
+            lng,
             country
           };
           geoCache[key] = placeObj;
@@ -994,6 +1028,8 @@
           return placeObj;
         } catch {
           return null;
+        } finally {
+          if (timer) clearTimeout(timer);
         }
       }
 
@@ -1194,6 +1230,11 @@
         }
 
         const style = MAP_STYLES[styleKey] || MAP_STYLES.satellite;
+        // Evict oldest cached tiles if cache grows too large
+        if (tileCache.size > 400) {
+          const firstKey = tileCache.keys().next().value;
+          if (firstKey !== undefined) tileCache.delete(firstKey);
+        }
         const img = new Image();
         img.crossOrigin = "anonymous";
         const entry = { img, loaded: false, failed: false };
@@ -1277,18 +1318,22 @@
         ctx.fillStyle = style.bg;
         ctx.fillRect(0, 0, width, height);
 
-        const z = clamp(Math.floor(cam.zoom), 1, 12);
-        const scale = Math.pow(2, cam.zoom - z);
-        const tileSize = 256 * scale;
+        const safeZoom = Number.isFinite(cam.zoom) ? cam.zoom : 6.2;
+        const safeLat = Number.isFinite(cam.lat) ? cam.lat : 23.8103;
+        const safeLng = Number.isFinite(cam.lng) ? cam.lng : 90.4125;
+
+        const z = clamp(Math.floor(safeZoom), 1, 12);
+        const scale = Math.pow(2, safeZoom - z);
+        const tileSize = Math.max(128, 256 * scale);
         const n = Math.pow(2, z);
-        const centerW = latLngToWorld(cam.lat, cam.lng);
+        const centerW = latLngToWorld(safeLat, safeLng);
         const centerPxX = centerW.x * n * tileSize;
         const centerPxY = centerW.y * n * tileSize;
 
         const minTileX = Math.floor((centerPxX - width / 2) / tileSize) - 1;
-        const maxTileX = Math.ceil((centerPxX + width / 2) / tileSize) + 1;
+        const maxTileX = Math.min(minTileX + 12, Math.ceil((centerPxX + width / 2) / tileSize) + 1);
         const minTileY = Math.floor((centerPxY - height / 2) / tileSize) - 1;
-        const maxTileY = Math.ceil((centerPxY + height / 2) / tileSize) + 1;
+        const maxTileY = Math.min(minTileY + 16, Math.ceil((centerPxY + height / 2) / tileSize) + 1);
 
         for (let ty = minTileY; ty <= maxTileY; ty++) {
           if (ty < 0 || ty >= n) continue;
@@ -1799,32 +1844,36 @@
       }
 
       function animateLoop(ts) {
-        if (lastFrameTs === null) lastFrameTs = ts;
-        const dt = Math.min(0.1, (ts - lastFrameTs) / 1000);
-        lastFrameTs = ts;
+        try {
+          if (lastFrameTs === null) lastFrameTs = ts;
+          const dt = Math.min(0.1, Math.max(0, (ts - lastFrameTs) / 1000));
+          lastFrameTs = ts;
 
-        const total = getTotalDuration();
-        if (isPlaying && activeRoutes.length > 0) {
-          currentTimeSec += dt;
-          if (currentTimeSec >= total) {
-            if (isRecording) {
-              currentTimeSec = total;
-              renderFrame(currentTimeSec);
-              stopVideoExport();
-            } else {
-              currentTimeSec = 0;
+          const total = getTotalDuration();
+          if (isPlaying && activeRoutes.length > 0) {
+            currentTimeSec += dt;
+            if (currentTimeSec >= total) {
+              if (isRecording) {
+                currentTimeSec = total;
+                renderFrame(currentTimeSec);
+                stopVideoExport();
+              } else {
+                currentTimeSec = 0;
+              }
             }
+            updateTimelineUI();
           }
-          updateTimelineUI();
-        }
 
-        if (isRecording) {
-          const pct = Math.min(100, Math.round((currentTimeSec / total) * 100));
-          el.exportPctLabel.textContent = `${pct}%`;
-          el.exportProgressBar.style.width = `${pct}%`;
-        }
+          if (isRecording) {
+            const pct = Math.min(100, Math.round((currentTimeSec / total) * 100));
+            el.exportPctLabel.textContent = `${pct}%`;
+            el.exportProgressBar.style.width = `${pct}%`;
+          }
 
-        renderFrame(currentTimeSec);
+          renderFrame(currentTimeSec);
+        } catch (err) {
+          console.error("Render frame error:", err);
+        }
         requestAnimationFrame(animateLoop);
       }
 
@@ -2204,8 +2253,8 @@
                   <button data-place-del="${name.replace(/"/g, "&quot;")}" class="text-slate-500 hover:text-rose-400 font-bold px-1">×</button>
                 </div>
                 <div class="grid grid-cols-2 gap-1.5">
-                  <input type="number" step="0.0001" data-place-lat="${name.replace(/"/g, "&quot;")}" value="${p.lat.toFixed(4)}" class="w-full rounded bg-[#131b2b] border border-white/10 px-2 py-1 text-[10px] font-mono text-slate-300" />
-                  <input type="number" step="0.0001" data-place-lng="${name.replace(/"/g, "&quot;")}" value="${p.lng.toFixed(4)}" class="w-full rounded bg-[#131b2b] border border-white/10 px-2 py-1 text-[10px] font-mono text-slate-300" />
+                  <input type="number" step="0.0001" data-place-lat="${name.replace(/"/g, "&quot;")}" value="${Number(p.lat || 0).toFixed(4)}" class="w-full rounded bg-[#131b2b] border border-white/10 px-2 py-1 text-[10px] font-mono text-slate-300" />
+                  <input type="number" step="0.0001" data-place-lng="${name.replace(/"/g, "&quot;")}" value="${Number(p.lng || 0).toFixed(4)}" class="w-full rounded bg-[#131b2b] border border-white/10 px-2 py-1 text-[10px] font-mono text-slate-300" />
                 </div>
               </div>
             `;
@@ -2581,20 +2630,44 @@
       // =========================================================================
       // 12. BOOTSTRAP ON WINDOW LOAD
       // =========================================================================
-      window.onload = () => {
-        const restored = loadProjectFromStorage();
-        syncSettingsToUI();
-        bindEvents();
-        requestAnimationFrame(animateLoop);
+      // 12. BOOTSTRAP (IMMEDIATE ON DOM READY + WINDOW LOAD FALLBACK)
+      // =========================================================================
+      let appInitialized = false;
+      function initApp() {
+        if (appInitialized) return;
+        appInitialized = true;
 
-        if (restored && project.legs.length > 0) {
-          rebuildRoutes();
-          renderSidebarLists();
-          preloadRouteTiles().then(() => { currentTimeSec = 0; setPlaying(true); });
-        } else {
-          loadAndMapBulkText(PRESET_TEXTS.demo, true);
+        try {
+          bindEvents();
+        } catch (err) {
+          console.error("Failed to bind UI events:", err);
         }
-      };
+
+        try {
+          const restored = loadProjectFromStorage();
+          syncSettingsToUI();
+          requestAnimationFrame(animateLoop);
+
+          if (restored && project.legs.length > 0) {
+            rebuildRoutes();
+            renderSidebarLists();
+            preloadRouteTiles().then(() => { currentTimeSec = 0; setPlaying(true); });
+          } else {
+            loadAndMapBulkText(PRESET_TEXTS.demo, true);
+          }
+        } catch (err) {
+          console.error("Startup error, resetting to default demo:", err);
+          loadAndMapBulkText(PRESET_TEXTS.demo, true);
+          requestAnimationFrame(animateLoop);
+        }
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", initApp);
+      } else {
+        initApp();
+      }
+      window.onload = initApp;
     })();
   </script>
 </body>
